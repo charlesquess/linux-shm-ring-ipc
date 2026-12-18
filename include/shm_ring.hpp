@@ -56,8 +56,6 @@ inline void sem_post_retry(sem_t* sem) {
   }
 }
 
-// POSIX shared-memory single-producer / single-consumer ring buffer.
-// Slots are fixed-size, cache-line aligned, and carry seq/len/checksum/timestamp metadata.
 class SharedRing {
  public:
   SharedRing(const std::string& name, std::uint32_t capacity, std::uint32_t slot_size)
@@ -66,8 +64,13 @@ class SharedRing {
     payload_offset_ = align_up(sizeof(SlotHeader), 64);
     stride_ = align_up(payload_offset_ + slot_size_, 64);
     const std::size_t total = align_up(sizeof(SharedHeader), 64) + stride_ * capacity_;
-    fd_ = ::shm_open(name_.c_str(), O_CREAT | O_RDWR, 0600);
+    fd_ = ::shm_open(name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd_ < 0) throw std::runtime_error("shm_open failed: " + std::string(std::strerror(errno)));
+    // Children inherit the mapping via fork; nobody reopens it by name.
+    if (::shm_unlink(name_.c_str()) != 0) {
+      ::close(fd_);
+      throw std::runtime_error("shm_unlink failed");
+    }
     if (::ftruncate(fd_, static_cast<off_t>(total)) != 0) {
       ::close(fd_);
       throw std::runtime_error("ftruncate failed: " + std::string(std::strerror(errno)));
@@ -79,7 +82,6 @@ class SharedRing {
     }
     mapping_size_ = total;
     header_ = reinterpret_cast<SharedHeader*>(mapping_);
-    // mmap memory is zero-filled; initialize atomics/semaphores explicitly.
     new (header_) SharedHeader();
     header_->magic = kShmMagic;
     header_->version = kShmVersion;
@@ -118,7 +120,6 @@ class SharedRing {
   std::uint32_t slot_size() const { return slot_size_; }
   const std::string& name() const { return name_; }
 
-  void unlink() { ::shm_unlink(name_.c_str()); }
 
  private:
   std::string name_;

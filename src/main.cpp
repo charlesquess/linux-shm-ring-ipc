@@ -28,7 +28,7 @@ struct ConsumerStats {
   std::uint64_t verified = 0;
   std::uint64_t errors = 0;
   std::uint64_t bytes = 0;
-  double elapsed_ms = 0.0;
+  double verified_avg_us = 0.0;
   double avg_us = 0.0;
   double p50_us = 0.0;
   double p95_us = 0.0;
@@ -67,9 +67,9 @@ ConsumerStats consume(SharedRing& ring, std::uint64_t messages) {
   SharedHeader* h = ring.header();
   const std::uint32_t cap = ring.capacity();
   std::vector<double> latency_us;
-  latency_us.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(messages, 200000)));
+  latency_us.reserve(messages);
   ConsumerStats stats;
-  const auto start = std::chrono::steady_clock::now();
+  double verified_ns = 0;
   for (std::uint64_t expected = 1; expected <= messages; ++expected) {
     sem_wait_retry(&h->not_empty);
     const std::uint32_t head = h->head.load(std::memory_order_acquire);
@@ -81,6 +81,7 @@ ConsumerStats consume(SharedRing& ring, std::uint64_t messages) {
     const bool checksum_ok =
         header_ok && fnv1a(payload, slot_header->len) == slot_header->checksum;
     if (header_ok && checksum_ok) {
+      verified_ns += now_ns() - slot_header->timestamp_ns;
       stats.verified += 1;
       stats.bytes += slot_header->len;
       latency_us.push_back(static_cast<double>(received_ns - slot_header->timestamp_ns) / 1000.0);
@@ -91,9 +92,8 @@ ConsumerStats consume(SharedRing& ring, std::uint64_t messages) {
     h->consumed.fetch_add(1, std::memory_order_relaxed);
     sem_post_retry(&h->not_full);
   }
-  stats.elapsed_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (!latency_us.empty()) {
+    stats.verified_avg_us = verified_ns / stats.verified / 1000.;
     std::sort(latency_us.begin(), latency_us.end());
     auto pct = [&](double p) {
       const double rank = (p / 100.0) * static_cast<double>(latency_us.size() - 1);
@@ -117,6 +117,7 @@ void write_all(int fd, const void* data, std::size_t size) {
   const auto* ptr = static_cast<const std::uint8_t*>(data);
   while (size > 0) {
     const ssize_t n = ::write(fd, ptr, size);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) throw std::runtime_error("pipe write failed");
     ptr += n;
     size -= static_cast<std::size_t>(n);
@@ -127,6 +128,7 @@ void read_all(int fd, void* data, std::size_t size) {
   auto* ptr = static_cast<std::uint8_t*>(data);
   while (size > 0) {
     const ssize_t n = ::read(fd, ptr, size);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) throw std::runtime_error("pipe read failed");
     ptr += n;
     size -= static_cast<std::size_t>(n);
@@ -187,10 +189,10 @@ int run_bench(const std::string& name, std::uint64_t messages, std::uint32_t siz
             << " size=" << size << " capacity=" << capacity << " elapsed_ms=" << elapsed_ms
             << " produced=" << produced << " consumed=" << consumed
             << " verified=" << stats.verified << " errors=" << stats.errors
-            << " throughput_mb_s=" << mb_per_sec << " avg_us=" << stats.avg_us
+            << " throughput_mib_s=" << mb_per_sec << " avg_us=" << stats.avg_us
+            << " verified_avg_us=" << stats.verified_avg_us
             << " p50_us=" << stats.p50_us << " p95_us=" << stats.p95_us
             << " p99_us=" << stats.p99_us << " max_us=" << stats.max_us << '\n';
-  ring.unlink();
   const bool child_ok = producer_status == 0 && consumer_status == 0;
   return (child_ok && stats.errors == 0 && stats.verified == messages && consumed == messages) ? 0 : 1;
 }
@@ -219,6 +221,7 @@ int main(int argc, char** argv) {
       else if (arg == "--name") name = next();
       else throw std::runtime_error("unknown argument: " + arg);
     }
+    if (!messages || messages > 10000000) throw std::runtime_error("messages must be in [1, 10000000]");
     return run_bench(name, messages, size, capacity);
   } catch (const std::exception& error) {
     std::cerr << "fatal: " << error.what() << '\n';
